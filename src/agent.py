@@ -121,6 +121,15 @@ async def my_agent(ctx: JobContext):
     # Join the room and connect to the user
     await ctx.connect()
 
+    @ctx.room.on("participant_connected")
+    def on_participant_connected(participant: rtc.RemoteParticipant):
+        logging.info("participant connected: %s %s", participant.sid, participant.identity)
+        
+
+    for participant in ctx.room.remote_participants.values():
+        logging.info(f"=== PARTICIPANT DETECTED {participant.identity} ===")
+        on_participant_connected(participant)
+
 
 if __name__ == "__main__":
     cli.run_app(server)
