@@ -130,10 +130,8 @@ async def my_agent(ctx: JobContext):
         ),
     )
 
-    # Join the room and connect to the user
-    await ctx.connect()
-
     # Helper function to start track egress for audio tracks
+    # Define this BEFORE connecting to ensure it's available for event handlers
     async def start_audio_track_egress(track_sid: str, participant_identity: str):
         """Start a track egress to record a single audio track to a file."""
         try:
@@ -175,6 +173,7 @@ async def my_agent(ctx: JobContext):
                 f"Failed to start track egress for {participant_identity}: {e}"
             )
 
+    # Register event handlers BEFORE connecting to the room
     @ctx.room.on("track_published")
     def on_track_published(
         publication: rtc.RemoteTrackPublication,
@@ -245,9 +244,40 @@ async def my_agent(ctx: JobContext):
             )
             return
 
+    # Connect to the room
+    await ctx.connect()
+
+    # Handle already-published tracks from participants already in the room
     for participant in ctx.room.remote_participants.values():
         logging.info(f"=== PARTICIPANT DETECTED {participant.identity} ===")
         on_participant_connected(participant)
+
+        # Check for already-published tracks
+        if participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD:
+            for publication in participant.track_publications.values():
+                if isinstance(publication, rtc.RemoteTrackPublication):
+                    logging.info(
+                        "Found existing track: participant=%s, track_sid=%s, kind=%s, source=%s",
+                        participant.identity,
+                        publication.sid,
+                        publication.kind,
+                        publication.source,
+                    )
+                    # Start egress for existing audio tracks
+                    if (
+                        publication.kind == rtc.TrackKind.KIND_AUDIO
+                        and publication.source == rtc.TrackSource.SOURCE_MICROPHONE
+                    ):
+                        logging.info(
+                            "Starting egress for existing participant audio: %s (track: %s)",
+                            participant.identity,
+                            publication.sid,
+                        )
+                        asyncio.create_task(
+                            start_audio_track_egress(
+                                publication.sid, participant.identity
+                            )
+                        )
 
     await session.generate_reply(instructions="Agent operational")
 
