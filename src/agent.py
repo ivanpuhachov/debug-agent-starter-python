@@ -1,7 +1,9 @@
+import asyncio
 import logging
+import os
 
 from dotenv import load_dotenv
-from livekit import rtc
+from livekit import api, rtc
 from livekit.agents import (
     Agent,
     AgentServer,
@@ -59,6 +61,13 @@ server.setup_fnc = prewarm
 
 @server.rtc_session()
 async def my_agent(ctx: JobContext):
+
+    # Initialize LiveKit API client for egress
+    livekit_api = api.LiveKitAPI(
+        url=os.getenv("LIVEKIT_URL"),
+        api_key=os.getenv("LIVEKIT_API_KEY"),
+        api_secret=os.getenv("LIVEKIT_API_SECRET"),
+    )
     # Logging setup
     # Add any other context you want in all log entries here
     ctx.log_context_fields = {
@@ -111,9 +120,12 @@ async def my_agent(ctx: JobContext):
         room=ctx.room,
         room_options=room_io.RoomOptions(
             audio_input=room_io.AudioInputOptions(
-                noise_cancellation=lambda params: noise_cancellation.BVCTelephony()
-                if params.participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_SIP
-                else noise_cancellation.BVC(),
+                noise_cancellation=lambda params: (
+                    noise_cancellation.BVCTelephony()
+                    if params.participant.kind
+                    == rtc.ParticipantKind.PARTICIPANT_KIND_SIP
+                    else noise_cancellation.BVC()
+                ),
             ),
         ),
     )
@@ -121,14 +133,123 @@ async def my_agent(ctx: JobContext):
     # Join the room and connect to the user
     await ctx.connect()
 
+    # Helper function to start track egress for audio tracks
+    async def start_audio_track_egress(track_sid: str, participant_identity: str):
+        """Start a track egress to record a single audio track to a file."""
+        try:
+            # Create output file path based on room name and participant identity
+            filepath = f"{os.getenv('AWS_PATH_TO_TRACING')}/{ctx.room.name}/{participant_identity}_audio.mp4"
+
+            logger.info(
+                "Starting track egress for %s (track: %s) -> %s",
+                participant_identity,
+                track_sid,
+                filepath,
+            )
+
+            # Create track egress request for this specific audio track
+            request = api.TrackEgressRequest(
+                room_name=ctx.room.name,
+                track_id=track_sid,
+                file=api.DirectFileOutput(
+                    filepath=filepath,
+                    s3=api.S3Upload(
+                        access_key=os.getenv("AWS_ACCESS_KEY_ID"),
+                        secret=os.getenv("AWS_SECRET_ACCESS_KEY"),
+                        region=os.getenv("AWS_REGION"),
+                        bucket=os.getenv("AWS_BUCKET"),
+                    ),
+                ),
+            )
+
+            # Start the egress
+            egress_info = await livekit_api.egress.start_track_egress(request)
+            logger.info(
+                "Track egress started: egress_id=%s, status=%s",
+                egress_info.egress_id,
+                egress_info.status,
+            )
+
+        except Exception as e:
+            logger.error(
+                f"Failed to start track egress for {participant_identity}: {e}"
+            )
+
+    @ctx.room.on("track_published")
+    def on_track_published(
+        publication: rtc.RemoteTrackPublication,
+        participant: rtc.RemoteParticipant,
+    ):
+        """Handle when a remote participant publishes a track."""
+        logger.info(
+            "Track published: participant=%s, track_sid=%s, kind=%s, source=%s",
+            participant.identity,
+            publication.sid,
+            publication.kind,
+            publication.source,
+        )
+
+        # Only record audio tracks from standard participants (not agents or other special participants)
+        if (
+            publication.kind == rtc.TrackKind.KIND_AUDIO
+            and participant.kind == rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD
+            and publication.source == rtc.TrackSource.SOURCE_MICROPHONE
+        ):
+            logger.info(
+                "Starting egress for participant audio: %s (track: %s)",
+                participant.identity,
+                publication.sid,
+            )
+            # Start egress asynchronously
+            asyncio.create_task(
+                start_audio_track_egress(publication.sid, participant.identity)
+            )
+
+    @ctx.room.on("local_track_published")
+    def on_local_track_published(publication: rtc.LocalTrackPublication):
+        """Handle when the agent publishes its own track."""
+        logger.info(
+            "Local track published: track_sid=%s, kind=%s, source=%s",
+            publication.sid,
+            publication.kind,
+            publication.source,
+        )
+
+        # Record the agent's audio output
+        if (
+            publication.kind == rtc.TrackKind.KIND_AUDIO
+            and publication.source == rtc.TrackSource.SOURCE_MICROPHONE
+        ):
+            logger.info(
+                "Starting egress for agent audio (track: %s)",
+                publication.sid,
+            )
+            # Use "agent" as the identity for the agent's audio
+            asyncio.create_task(start_audio_track_egress(publication.sid, "agent"))
+
     @ctx.room.on("participant_connected")
     def on_participant_connected(participant: rtc.RemoteParticipant):
-        logging.info("participant connected: %s %s", participant.sid, participant.identity)
-        
+        logging.info(
+            "participant connected: SID: %s, Identity: %s, Kind: %s",
+            participant.sid,
+            participant.identity,
+            participant.kind,
+        )
+        if participant.kind != rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD:
+            # see https://docs.livekit.io/home/get-started/api-primitives/#types-of-participants
+            # we only want to process standard participants (end-users)
+            logging.info(
+                "not processing participant: %s, kind is not %s",
+                participant.identity,
+                rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD,
+            )
+            return
 
     for participant in ctx.room.remote_participants.values():
         logging.info(f"=== PARTICIPANT DETECTED {participant.identity} ===")
         on_participant_connected(participant)
+
+    await session.generate_reply(instructions="Agent operational")
 
 
 if __name__ == "__main__":
